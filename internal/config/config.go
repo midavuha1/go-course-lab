@@ -18,6 +18,14 @@ type Config struct {
 	DatabaseMaxConnLifetime time.Duration
 	DatabaseConnectTimeout  time.Duration
 	DatabaseQueryTimeout    time.Duration
+
+	PositionCheckInterval time.Duration
+	PositionStaleAfter    time.Duration
+	PositionWorkers       int
+	PositionQueueSize     int
+
+	PushHTTPURL        string
+	PushRequestTimeout time.Duration
 }
 
 func mustString(key string) (string, error) {
@@ -78,6 +86,21 @@ func (c Config) validate() error {
 	if c.DatabaseMinConns > c.DatabaseMaxConns {
 		return fmt.Errorf("DATABASE_MIN_CONNS (%d) cannot be greater than DATABASE_MAX_CONNS (%d)", c.DatabaseMinConns, c.DatabaseMaxConns)
 	}
+	if c.PositionCheckInterval <= 0 {
+		return fmt.Errorf("POSITION_CHECK_INTERVAL must be positive, got %v", c.PositionCheckInterval)
+	}
+	if c.PositionStaleAfter <= 0 {
+		return fmt.Errorf("POSITION_STALE_AFTER must be positive, got %v", c.PositionStaleAfter)
+	}
+	if c.PositionWorkers <= 0 {
+		return fmt.Errorf("POSITION_WORKERS must be positive, got %d", c.PositionWorkers)
+	}
+	if c.PositionQueueSize <= 0 {
+		return fmt.Errorf("POSITION_QUEUE_SIZE must be positive, got %d", c.PositionQueueSize)
+	}
+	if c.PushRequestTimeout <= 0 {
+		return fmt.Errorf("PUSH_REQUEST_TIMEOUT must be positive, got %v", c.PushRequestTimeout)
+	}
 	return nil
 }
 
@@ -130,9 +153,45 @@ func Load() (Config, error) {
 		cfg.LogLevel = "info"
 	}
 
+	cfg.PositionCheckInterval = durationOrDefault("POSITION_CHECK_INTERVAL", 30*time.Second)
+	cfg.PositionStaleAfter = durationOrDefault("POSITION_STALE_AFTER", 60*time.Second)
+	cfg.PositionWorkers = intOrDefault("POSITION_WORKERS", 4)
+	cfg.PositionQueueSize = intOrDefault("POSITION_QUEUE_SIZE", 100)
+
+	cfg.PushHTTPURL, err = mustString("PUSH_HTTP_URL")
+	if err != nil {
+		return Config{}, err
+	}
+
+	cfg.PushRequestTimeout = durationOrDefault("PUSH_REQUEST_TIMEOUT", time.Second)
+
 	if err := cfg.validate(); err != nil {
 		return Config{}, err
 	}
 
 	return cfg, nil
+}
+
+func durationOrDefault(key string, def time.Duration) time.Duration {
+	s := os.Getenv(key)
+	if s == "" {
+		return def
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil {
+		return def
+	}
+	return d
+}
+
+func intOrDefault(key string, def int) int {
+	s := os.Getenv(key)
+	if s == "" {
+		return def
+	}
+	v, err := strconv.Atoi(s)
+	if err != nil {
+		return def
+	}
+	return v
 }

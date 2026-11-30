@@ -144,3 +144,170 @@ func TestTransaction_RollbackBothInserts(t *testing.T) {
 		t.Fatalf("history rows = %d, want 0", n)
 	}
 }
+
+func containsTrip(trips []domain.Trip, id uuid.UUID) bool {
+	for _, tr := range trips {
+		if tr.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+func TestRepository_ListStale(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	stale := newTrip(t, e)
+	stale.StartedAt = now.Add(-2 * time.Hour)
+	if err := e.repo.Create(ctx, stale); err != nil {
+		t.Fatalf("create stale: %v", err)
+	}
+
+	fresh := newTrip(t, e)
+	if err := e.repo.Create(ctx, fresh); err != nil {
+		t.Fatalf("create fresh: %v", err)
+	}
+
+	withFreshPosition := newTrip(t, e)
+	withFreshPosition.StartedAt = now.Add(-2 * time.Hour)
+	if err := e.repo.Create(ctx, withFreshPosition); err != nil {
+		t.Fatalf("create withFreshPosition: %v", err)
+	}
+	if err := e.repo.UpdateLastPosition(ctx, withFreshPosition.ID, now); err != nil {
+		t.Fatalf("UpdateLastPosition: %v", err)
+	}
+
+	completed := newTrip(t, e)
+	completed.StartedAt = now.Add(-2 * time.Hour)
+	if err := e.repo.Create(ctx, completed); err != nil {
+		t.Fatalf("create completed: %v", err)
+	}
+	if err := completed.Finish(now); err != nil {
+		t.Fatalf("Finish: %v", err)
+	}
+	if err := e.repo.Update(ctx, completed); err != nil {
+		t.Fatalf("update completed: %v", err)
+	}
+
+	got, err := e.repo.ListStale(ctx, time.Hour)
+	if err != nil {
+		t.Fatalf("ListStale: %v", err)
+	}
+	if !containsTrip(got, stale.ID) {
+		t.Fatalf("stale trip %s must be listed", stale.ID)
+	}
+	for _, id := range []uuid.UUID{fresh.ID, withFreshPosition.ID, completed.ID} {
+		if containsTrip(got, id) {
+			t.Fatalf("trip %s must not be listed as stale", id)
+		}
+	}
+}
+
+func TestRepository_SavePositionOutOfOrder(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	tr := newTrip(t, e)
+	if err := e.repo.Create(ctx, tr); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	t1 := time.Now().UTC().Add(-time.Minute).Truncate(time.Microsecond)
+	t0 := t1.Add(-5 * time.Minute)
+
+	p1, err := domain.NewPosition(tr.ID, domain.Point{Latitude: 59.91, Longitude: 30.31}, t1, time.Now().UTC())
+	if err != nil {
+		t.Fatalf("NewPosition t1: %v", err)
+	}
+	if _, err := e.repo.SavePosition(ctx, p1); err != nil {
+		t.Fatalf("SavePosition t1: %v", err)
+	}
+	if err := e.repo.UpdateLastPosition(ctx, tr.ID, t1); err != nil {
+		t.Fatalf("UpdateLastPosition t1: %v", err)
+	}
+
+	p0, err := domain.NewPosition(tr.ID, domain.Point{Latitude: 59.90, Longitude: 30.30}, t0, time.Now().UTC())
+	if err != nil {
+		t.Fatalf("NewPosition t0: %v", err)
+	}
+	if _, err := e.repo.SavePosition(ctx, p0); err != nil {
+		t.Fatalf("SavePosition t0: %v", err)
+	}
+	if err := e.repo.UpdateLastPosition(ctx, tr.ID, t0); err != nil {
+		t.Fatalf("UpdateLastPosition t0: %v", err)
+	}
+
+	got, err := e.repo.GetByID(ctx, tr.ID)
+	if err != nil {
+		t.Fatalf("GetByID: %v", err)
+	}
+	if got.LastPositionAt == nil {
+		t.Fatal("LastPositionAt is nil")
+	}
+	if !t1.Equal(*got.LastPositionAt) {
+		t.Fatalf("LastPositionAt = %v, want %v (GREATEST must keep the newest)", *got.LastPositionAt, t1)
+	}
+
+	positions, err := e.repo.ListPositions(ctx, tr.ID)
+	if err != nil {
+		t.Fatalf("ListPositions: %v", err)
+	}
+	if len(positions) != 2 {
+		t.Fatalf("positions = %d, want 2", len(positions))
+	}
+	if !positions[0].RecordedAt.Equal(t0) || !positions[1].RecordedAt.Equal(t1) {
+		t.Fatalf("positions out of order: %v, %v", positions[0].RecordedAt, positions[1].RecordedAt)
+	}
+}
+
+func TestTransaction_PositionRollback(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	tr := newTrip(t, e)
+	if err := e.repo.Create(ctx, tr); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	pos, err := domain.NewPosition(tr.ID, domain.Point{Latitude: 59.91, Longitude: 30.31},
+		time.Now().UTC(), time.Now().UTC())
+	if err != nil {
+		t.Fatalf("NewPosition: %v", err)
+	}
+
+	err = e.tx.Do(ctx, func(ctx context.Context) error {
+		if _, err := e.repo.SavePosition(ctx, pos); err != nil {
+			return err
+		}
+		if err := e.repo.UpdateLastPosition(ctx, tr.ID, pos.RecordedAt); err != nil {
+			return err
+		}
+		return e.repo.AddStatusHistory(ctx, tr.ID, nil, domain.Status("bogus"), "must fail")
+	})
+
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) {
+		t.Fatalf("err = %v, want *pgconn.PgError", err)
+	}
+	if pgErr.Code != "23514" {
+		t.Fatalf("pg code = %s, want 23514 (check_violation)", pgErr.Code)
+	}
+	if pgErr.ConstraintName != "trip_status_history_to_status_check" {
+		t.Fatalf("constraint = %s, want trip_status_history_to_status_check", pgErr.ConstraintName)
+	}
+
+	got, err := e.repo.GetByID(ctx, tr.ID)
+	if err != nil {
+		t.Fatalf("GetByID: %v", err)
+	}
+	if got.LastPositionAt != nil {
+		t.Fatalf("LastPositionAt = %v, want nil after rollback", *got.LastPositionAt)
+	}
+	var n int
+	if err := e.pool.QueryRow(ctx, "SELECT count(*) FROM trip_positions WHERE trip_id = $1", tr.ID).Scan(&n); err != nil {
+		t.Fatalf("count positions: %v", err)
+	}
+	if n != 0 {
+		t.Fatalf("position rows = %d, want 0 after rollback", n)
+	}
+}

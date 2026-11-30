@@ -10,6 +10,7 @@ import (
 const (
 	tableTrips             = "trips"
 	tableStatusHistory     = "trip_status_history"
+	columnStatus           = "status"
 	constraintDriverActive = "trips_driver_active_unique_idx"
 	pgCodeUniqueViolation  = "23505"
 )
@@ -17,7 +18,7 @@ const (
 var columns = []string{
 	"id", "user_id", "driver_id",
 	"start_latitude", "start_longitude", "end_latitude", "end_longitude",
-	"price", "status", "started_at", "finished_at",
+	"price", columnStatus, "started_at", "finished_at", "last_position_at",
 }
 
 type Repository struct {

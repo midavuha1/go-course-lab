@@ -2,12 +2,14 @@ package trip
 
 import "github.com/google/uuid"
 
+const reasonRequired = "is required"
+
 func (t Trip) validate() error {
 	if t.UserID == uuid.Nil {
-		return &ValidationError{Field: "user_id", Reason: "is required"}
+		return &ValidationError{Field: "user_id", Reason: reasonRequired}
 	}
 	if t.DriverID == uuid.Nil {
-		return &ValidationError{Field: "driver_id", Reason: "is required"}
+		return &ValidationError{Field: "driver_id", Reason: reasonRequired}
 	}
 	if err := validatePoint("start_point", t.Start); err != nil {
 		return err

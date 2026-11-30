@@ -15,7 +15,7 @@ func (r *Repository) CountActive(ctx context.Context) (int64, error) {
 
 	query, args, err := r.psql.Select("count(*)").
 		From(tableTrips).
-		Where(sq.Eq{"status": string(domain.StatusActive)}).
+		Where(sq.Eq{columnStatus: string(domain.StatusActive)}).
 		ToSql()
 	if err != nil {
 		return 0, fmt.Errorf("build count active trips: %w", err)
