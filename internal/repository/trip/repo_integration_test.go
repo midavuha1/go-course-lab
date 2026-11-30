@@ -5,11 +5,13 @@ package trip_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/midavuha1/go-course-lab/internal/config"
@@ -105,14 +107,30 @@ func TestTransaction_RollbackBothInserts(t *testing.T) {
 	ctx := context.Background()
 	tr := newTrip(t, e)
 
+	var inTx domain.Trip
 	err := e.tx.Do(ctx, func(ctx context.Context) error {
 		if err := e.repo.Create(ctx, tr); err != nil {
 			return err
 		}
+		var err error
+		if inTx, err = e.repo.GetByID(ctx, tr.ID); err != nil {
+			return fmt.Errorf("trip must be visible inside tx: %w", err)
+		}
 		return e.repo.AddStatusHistory(ctx, tr.ID, nil, domain.Status("bogus"), "must fail")
 	})
-	if err == nil {
-		t.Fatal("want error from the second insert")
+
+	if inTx.ID != tr.ID {
+		t.Fatalf("first insert did not happen inside tx: %+v", inTx)
+	}
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) {
+		t.Fatalf("err = %v, want *pgconn.PgError", err)
+	}
+	if pgErr.Code != "23514" {
+		t.Fatalf("pg code = %s, want 23514 (check_violation)", pgErr.Code)
+	}
+	if pgErr.ConstraintName != "trip_status_history_to_status_check" {
+		t.Fatalf("constraint = %s, want trip_status_history_to_status_check", pgErr.ConstraintName)
 	}
 
 	if _, err := e.repo.GetByID(ctx, tr.ID); !errors.Is(err, domain.ErrTripNotFound) {

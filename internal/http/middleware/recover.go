@@ -6,6 +6,9 @@ import (
 	"net/http"
 	"runtime/debug"
 
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
+
 	"github.com/midavuha1/go-course-lab/internal/http/domainerror"
 )
 
@@ -17,13 +20,29 @@ func Recover(logger *slog.Logger) func(http.Handler) http.Handler {
 				if rec == nil {
 					return
 				}
+
 				if rec == http.ErrAbortHandler {
 					panic(rec)
 				}
-				logger.ErrorContext(r.Context(), "panic recovered",
-					slog.Any("panic", rec), slog.String("stack", string(debug.Stack())))
-				domainerror.Respond(w, r, fmt.Errorf("panic: %v", rec))
+
+				span := trace.SpanFromContext(r.Context())
+				span.SetStatus(codes.Error, "Internal Server Error")
+
+				logger.LogAttrs(
+					r.Context(),
+					slog.LevelError,
+					"panic recovered",
+					slog.Any("panic", rec),
+					slog.String("stack", string(debug.Stack())),
+				)
+
+				domainerror.Respond(
+					w,
+					r,
+					fmt.Errorf("panic: %v", rec),
+				)
 			}()
+
 			next.ServeHTTP(w, r)
 		})
 	}

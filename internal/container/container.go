@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/exaring/otelpgx"
 	"go.opentelemetry.io/otel"
 
 	"github.com/midavuha1/go-course-lab/internal/config"
@@ -56,11 +55,10 @@ func New(ctx context.Context, cfg config.Config) (_ *Container, err error) {
 		logger.Warn("telemetry export failed", slog.String("error", err.Error()))
 	}))
 
-	dbTracer := otelpgx.NewTracer(
-		otelpgx.WithTracerProvider(providers.Tracer),
-		otelpgx.WithMeterProvider(providers.Meter),
-		otelpgx.WithMetricOperationName(otelpgx.SQLOperationName),
-	)
+	dbTracer, err := postgres.NewQueryTracer(providers.Tracer, providers.Meter)
+	if err != nil {
+		return nil, fmt.Errorf("create database tracer: %w", err)
+	}
 
 	pool, err := postgres.NewPool(ctx, cfg, dbTracer)
 	if err != nil {
@@ -94,10 +92,10 @@ func New(ctx context.Context, cfg config.Config) (_ *Container, err error) {
 		Finish: finishhttp.New(finishUC, logger),
 		Health: health.New(pool, cfg.DatabaseQueryTimeout, logger),
 	}, logger,
-		middleware.Recover(logger),
 		middleware.Tracing(providers.Tracer, providers.Propagator),
 		middleware.Logging(logger),
 		httpMetrics.Middleware(),
+		middleware.Recover(logger),
 	)
 
 	c.Server = &http.Server{
