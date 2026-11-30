@@ -1,0 +1,5 @@
+{"user_id":"aaaaaaaa-1111-4222-8333-444444444444",
+ "driver_id":"bbbbbbbb-1111-4222-8333-444444444444",
+ "start_point":{"latitude":59.9398,"longitude":30.3146},
+ "end_point":{"latitude":59.9290,"longitude":30.3626},
+ "price":900}
