@@ -11,12 +11,15 @@ import (
 	"go.opentelemetry.io/otel"
 
 	"github.com/midavuha1/go-course-lab/internal/config"
+	"github.com/midavuha1/go-course-lab/internal/gateway/push"
 	"github.com/midavuha1/go-course-lab/internal/http/health"
 	"github.com/midavuha1/go-course-lab/internal/http/middleware"
 	"github.com/midavuha1/go-course-lab/internal/http/router"
 	createhttp "github.com/midavuha1/go-course-lab/internal/http/trip/create"
 	finishhttp "github.com/midavuha1/go-course-lab/internal/http/trip/finish"
 	gethttp "github.com/midavuha1/go-course-lab/internal/http/trip/get"
+	positionlisthttp "github.com/midavuha1/go-course-lab/internal/http/trip/positions/list"
+	positionsavehttp "github.com/midavuha1/go-course-lab/internal/http/trip/positions/save"
 	"github.com/midavuha1/go-course-lab/internal/infra/postgres"
 	"github.com/midavuha1/go-course-lab/internal/infra/postgres/transaction"
 	"github.com/midavuha1/go-course-lab/internal/infra/telemetry"
@@ -24,6 +27,9 @@ import (
 	createuc "github.com/midavuha1/go-course-lab/internal/usecase/trip/create"
 	finishuc "github.com/midavuha1/go-course-lab/internal/usecase/trip/finish"
 	getuc "github.com/midavuha1/go-course-lab/internal/usecase/trip/get"
+	positionlistuc "github.com/midavuha1/go-course-lab/internal/usecase/trip/positions/list"
+	positionsaveuc "github.com/midavuha1/go-course-lab/internal/usecase/trip/positions/save"
+	"github.com/midavuha1/go-course-lab/internal/worker/positions"
 )
 
 type Container struct {
@@ -86,11 +92,38 @@ func New(ctx context.Context, cfg config.Config) (_ *Container, err error) {
 	getUC := getuc.New(tripRepo)
 	finishUC := finishuc.New(tripRepo, txManager, tripMetrics, logger)
 
+	pushClient := push.NewClient(cfg.PushHTTPURL, cfg.PushRequestTimeout)
+
+	workerMetrics, err := positions.NewMetrics(providers.Meter)
+	if err != nil {
+		return nil, fmt.Errorf("create worker metrics: %w", err)
+	}
+
+	worker := positions.New(tripRepo, pushClient, workerMetrics, logger, providers.Tracer, positions.Config{
+		CheckInterval: cfg.PositionCheckInterval,
+		StaleAfter:    cfg.PositionStaleAfter,
+		Workers:       cfg.PositionWorkers,
+		QueueSize:     cfg.PositionQueueSize,
+		PushTimeout:   cfg.PushRequestTimeout,
+	})
+	worker.Start(context.WithoutCancel(ctx))
+	c.closers = append(c.closers, worker.Stop)
+
+	positionMetrics, err := telemetry.NewPositionMetrics(providers.Meter)
+	if err != nil {
+		return nil, err
+	}
+
+	positionSaveUC := positionsaveuc.New(tripRepo, txManager, positionMetrics, worker, logger)
+	positionListUC := positionlistuc.New(tripRepo)
+
 	handler := router.New(router.Handlers{
-		Create: createhttp.New(createUC, logger),
-		Get:    gethttp.New(getUC, logger),
-		Finish: finishhttp.New(finishUC, logger),
-		Health: health.New(pool, cfg.DatabaseQueryTimeout, logger),
+		Create:       createhttp.New(createUC, logger),
+		Get:          gethttp.New(getUC, logger),
+		Finish:       finishhttp.New(finishUC, logger),
+		PositionSave: positionsavehttp.New(positionSaveUC, logger),
+		PositionList: positionlisthttp.New(positionListUC, logger),
+		Health:       health.New(pool, cfg.DatabaseQueryTimeout, logger),
 	}, logger,
 		middleware.Tracing(providers.Tracer, providers.Propagator),
 		middleware.Logging(logger),

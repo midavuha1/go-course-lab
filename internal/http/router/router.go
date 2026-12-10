@@ -13,13 +13,17 @@ import (
 	"github.com/midavuha1/go-course-lab/internal/http/trip/create"
 	"github.com/midavuha1/go-course-lab/internal/http/trip/finish"
 	"github.com/midavuha1/go-course-lab/internal/http/trip/get"
+	"github.com/midavuha1/go-course-lab/internal/http/trip/positions/list"
+	"github.com/midavuha1/go-course-lab/internal/http/trip/positions/save"
 )
 
 type Handlers struct {
-	Create *create.Handler
-	Get    *get.Handler
-	Finish *finish.Handler
-	Health *health.Handler
+	Create       *create.Handler
+	Get          *get.Handler
+	Finish       *finish.Handler
+	PositionSave *save.Handler
+	PositionList *list.Handler
+	Health       *health.Handler
 }
 
 type server struct {
@@ -38,6 +42,14 @@ func (s *server) GetTrip(w http.ResponseWriter, r *http.Request, tripID api.Trip
 
 func (s *server) FinishTrip(w http.ResponseWriter, r *http.Request, tripID api.TripId) {
 	s.h.Finish.Handle(w, r, tripID)
+}
+
+func (s *server) CreateTripPosition(w http.ResponseWriter, r *http.Request, tripID api.TripId) {
+	s.h.PositionSave.Handle(w, r, tripID)
+}
+
+func (s *server) ListTripPositions(w http.ResponseWriter, r *http.Request, tripID api.TripId) {
+	s.h.PositionList.Handle(w, r, tripID)
 }
 
 func (s *server) Health(w http.ResponseWriter, r *http.Request) { s.h.Health.Health(w, r) }
