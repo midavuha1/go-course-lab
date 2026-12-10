@@ -26,6 +26,16 @@ type Config struct {
 
 	PushHTTPURL        string
 	PushRequestTimeout time.Duration
+
+	GRPCAddr      string
+	PushGRPCAddr  string
+	PushTransport string
+
+	BrokerBrokers        string
+	TripEventsTopic      string
+	TripCommandsTopic    string
+	TripCommandsDLQTopic string
+	ConsumerGroup        string
 }
 
 func mustString(key string) (string, error) {
@@ -101,6 +111,9 @@ func (c Config) validate() error {
 	if c.PushRequestTimeout <= 0 {
 		return fmt.Errorf("PUSH_REQUEST_TIMEOUT must be positive, got %v", c.PushRequestTimeout)
 	}
+	if c.PushTransport != "grpc" && c.PushTransport != "http" {
+		return fmt.Errorf("PUSH_TRANSPORT must be grpc or http, got %q", c.PushTransport)
+	}
 	return nil
 }
 
@@ -165,11 +178,40 @@ func Load() (Config, error) {
 
 	cfg.PushRequestTimeout = durationOrDefault("PUSH_REQUEST_TIMEOUT", time.Second)
 
+	cfg.GRPCAddr, err = mustString("GRPC_ADDR")
+	if err != nil {
+		return Config{}, err
+	}
+
+	cfg.PushGRPCAddr, err = mustString("PUSH_GRPC_ADDR")
+	if err != nil {
+		return Config{}, err
+	}
+
+	cfg.PushTransport = stringOrDefault("PUSH_TRANSPORT", "grpc")
+
+	cfg.BrokerBrokers, err = mustString("BROKER_BROKERS")
+	if err != nil {
+		return Config{}, err
+	}
+
+	cfg.TripEventsTopic = stringOrDefault("TRIP_EVENTS_TOPIC", "trip.events.v1")
+	cfg.TripCommandsTopic = stringOrDefault("TRIP_COMMANDS_TOPIC", "trip.commands.v1")
+	cfg.TripCommandsDLQTopic = stringOrDefault("TRIP_COMMANDS_DLQ_TOPIC", "trip.commands.v1.dlq")
+	cfg.ConsumerGroup = stringOrDefault("CONSUMER_GROUP", "trip-service")
+
 	if err := cfg.validate(); err != nil {
 		return Config{}, err
 	}
 
 	return cfg, nil
+}
+
+func stringOrDefault(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return def
 }
 
 func durationOrDefault(key string, def time.Duration) time.Duration {

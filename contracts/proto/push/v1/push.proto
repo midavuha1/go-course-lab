@@ -2,7 +2,7 @@ syntax = "proto3";
 
 package tripgo.push.v1;
 
-option go_package = "github.com/course-go-autumn-2026/homework/gen/push/v1;pushv1";
+option go_package = "github.com/midavuha1/go-course-lab/internal/generated/push/v1;pushv1";
 
 import "google/protobuf/timestamp.proto";
 

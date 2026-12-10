@@ -43,6 +43,12 @@ func run() error {
 			errCh <- err
 		}
 	}()
+	go func() {
+		logger.Info("starting gRPC server", slog.String("addr", cfg.GRPCAddr))
+		if err := c.GRPCServer.Serve(); err != nil {
+			errCh <- fmt.Errorf("grpc serve: %w", err)
+		}
+	}()
 
 	var runErr error
 	select {
@@ -58,6 +64,17 @@ func run() error {
 	logger.Info("graceful shutdown initiated", slog.Duration("timeout", cfg.ShutdownTimeout))
 	if err := c.Server.Shutdown(shutdownCtx); err != nil {
 		runErr = errors.Join(runErr, fmt.Errorf("server shutdown: %w", err))
+	}
+
+	grpcStopped := make(chan struct{})
+	go func() {
+		c.GRPCServer.GracefulStop()
+		close(grpcStopped)
+	}()
+	select {
+	case <-grpcStopped:
+	case <-shutdownCtx.Done():
+		runErr = errors.Join(runErr, fmt.Errorf("grpc graceful stop: %w", shutdownCtx.Err()))
 	}
 
 	if err := c.Close(shutdownCtx); err != nil {
