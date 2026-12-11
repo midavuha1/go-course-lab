@@ -28,22 +28,34 @@ func TestUsecase_Finish(t *testing.T) {
 
 	tests := []struct {
 		name    string
-		setup   func(repo *MocktripRepository, tx *MocktxManager, metrics *MocktripMetrics)
+		setup   func(repo *MocktripRepository, tx *MocktxManager, metrics *MocktripMetrics, events *MockeventsPublisher)
 		wantErr error
 	}{
 		{
 			name: "active trip finishes",
-			setup: func(repo *MocktripRepository, tx *MocktxManager, metrics *MocktripMetrics) {
+			setup: func(repo *MocktripRepository, tx *MocktxManager, metrics *MocktripMetrics, events *MockeventsPublisher) {
 				runInTx(tx)
 				repo.EXPECT().GetByIDForUpdate(gomock.Any(), id).Return(trip.Trip{ID: id, Status: trip.StatusActive}, nil)
 				repo.EXPECT().Update(gomock.Any(), gomock.Any()).Return(nil)
 				repo.EXPECT().AddStatusHistory(gomock.Any(), id, ptr(trip.StatusActive), trip.StatusCompleted, trip.ReasonFinished).Return(nil)
 				metrics.EXPECT().TripCompleted(gomock.Any())
+				events.EXPECT().PublishTripCompleted(gomock.Any(), gomock.Any()).Return(nil)
+			},
+		},
+		{
+			name: "publish error does not fail finish",
+			setup: func(repo *MocktripRepository, tx *MocktxManager, metrics *MocktripMetrics, events *MockeventsPublisher) {
+				runInTx(tx)
+				repo.EXPECT().GetByIDForUpdate(gomock.Any(), id).Return(trip.Trip{ID: id, Status: trip.StatusActive}, nil)
+				repo.EXPECT().Update(gomock.Any(), gomock.Any()).Return(nil)
+				repo.EXPECT().AddStatusHistory(gomock.Any(), id, ptr(trip.StatusActive), trip.StatusCompleted, trip.ReasonFinished).Return(nil)
+				metrics.EXPECT().TripCompleted(gomock.Any())
+				events.EXPECT().PublishTripCompleted(gomock.Any(), gomock.Any()).Return(errDB)
 			},
 		},
 		{
 			name: "completed trip: no update, no history, no metric",
-			setup: func(repo *MocktripRepository, tx *MocktxManager, _ *MocktripMetrics) {
+			setup: func(repo *MocktripRepository, tx *MocktxManager, _ *MocktripMetrics, _ *MockeventsPublisher) {
 				runInTx(tx)
 				repo.EXPECT().GetByIDForUpdate(gomock.Any(), id).Return(trip.Trip{ID: id, Status: trip.StatusCompleted}, nil)
 			},
@@ -51,7 +63,7 @@ func TestUsecase_Finish(t *testing.T) {
 		},
 		{
 			name: "trip not found",
-			setup: func(repo *MocktripRepository, tx *MocktxManager, _ *MocktripMetrics) {
+			setup: func(repo *MocktripRepository, tx *MocktxManager, _ *MocktripMetrics, _ *MockeventsPublisher) {
 				runInTx(tx)
 				repo.EXPECT().GetByIDForUpdate(gomock.Any(), id).Return(trip.Trip{}, trip.ErrTripNotFound)
 			},
@@ -59,7 +71,7 @@ func TestUsecase_Finish(t *testing.T) {
 		},
 		{
 			name: "update failure is returned wrapped, history not written",
-			setup: func(repo *MocktripRepository, tx *MocktxManager, _ *MocktripMetrics) {
+			setup: func(repo *MocktripRepository, tx *MocktxManager, _ *MocktripMetrics, _ *MockeventsPublisher) {
 				runInTx(tx)
 				repo.EXPECT().GetByIDForUpdate(gomock.Any(), id).Return(trip.Trip{ID: id, Status: trip.StatusActive}, nil)
 				repo.EXPECT().Update(gomock.Any(), gomock.Any()).Return(fmt.Errorf("update trip: %w", errDB))
@@ -74,9 +86,10 @@ func TestUsecase_Finish(t *testing.T) {
 			repo := NewMocktripRepository(ctrl)
 			tx := NewMocktxManager(ctrl)
 			metrics := NewMocktripMetrics(ctrl)
-			tt.setup(repo, tx, metrics)
+			events := NewMockeventsPublisher(ctrl)
+			tt.setup(repo, tx, metrics, events)
 
-			uc := finish.New(repo, tx, metrics, slog.New(slog.DiscardHandler))
+			uc := finish.New(repo, tx, metrics, events, slog.New(slog.DiscardHandler))
 
 			got, err := uc.Finish(context.Background(), id)
 

@@ -311,3 +311,73 @@ func TestTransaction_PositionRollback(t *testing.T) {
 		t.Fatalf("position rows = %d, want 0 after rollback", n)
 	}
 }
+
+func TestRepository_ProcessedCommands(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	tr := newTrip(t, e)
+	if err := e.repo.Create(ctx, tr); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	commandID := uuid.New()
+
+	exists, err := e.repo.CommandExists(ctx, commandID)
+	if err != nil || exists {
+		t.Fatalf("CommandExists before insert = %v, %v; want false, nil", exists, err)
+	}
+	inserted, err := e.repo.InsertProcessedCommand(ctx, commandID, tr.ID)
+	if err != nil || !inserted {
+		t.Fatalf("first InsertProcessedCommand = %v, %v; want true, nil", inserted, err)
+	}
+	exists, err = e.repo.CommandExists(ctx, commandID)
+	if err != nil || !exists {
+		t.Fatalf("CommandExists after insert = %v, %v; want true, nil", exists, err)
+	}
+	inserted, err = e.repo.InsertProcessedCommand(ctx, commandID, tr.ID)
+	if err != nil || inserted {
+		t.Fatalf("duplicate InsertProcessedCommand = %v, %v; want false, nil", inserted, err)
+	}
+}
+
+func TestTransaction_ProcessedCommandConflictRollsBackTrip(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	first := newTrip(t, e)
+	second := newTrip(t, e)
+	if err := e.repo.Create(ctx, first); err != nil {
+		t.Fatalf("create first trip: %v", err)
+	}
+	commandID := uuid.New()
+	inserted, err := e.repo.InsertProcessedCommand(ctx, commandID, first.ID)
+	if err != nil || !inserted {
+		t.Fatalf("insert command: %v, %v", inserted, err)
+	}
+
+	wantErr := errors.New("duplicate command: rollback")
+	err = e.tx.Do(ctx, func(ctx context.Context) error {
+		if err := e.repo.Create(ctx, second); err != nil {
+			return err
+		}
+		inserted, err := e.repo.InsertProcessedCommand(ctx, commandID, second.ID)
+		if err != nil {
+			return err
+		}
+		if !inserted {
+			return wantErr
+		}
+		return nil
+	})
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("transaction err = %v, want %v", err, wantErr)
+	}
+	if _, err := e.repo.GetByID(ctx, second.ID); !errors.Is(err, domain.ErrTripNotFound) {
+		t.Fatalf("second trip must be rolled back, err = %v", err)
+	}
+	var tripID uuid.UUID
+	if err := e.pool.QueryRow(ctx, "SELECT trip_id FROM processed_commands WHERE command_id = $1", commandID).Scan(&tripID); err != nil {
+		t.Fatalf("read processed command: %v", err)
+	}
+	if tripID != first.ID {
+		t.Fatalf("processed command trip_id = %s, want original %s", tripID, first.ID)
+	}
+}

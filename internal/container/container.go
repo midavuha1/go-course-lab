@@ -8,10 +8,16 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/twmb/franz-go/pkg/kgo"
 	"go.opentelemetry.io/otel"
 
 	"github.com/midavuha1/go-course-lab/internal/config"
+	"github.com/midavuha1/go-course-lab/internal/consumer/tripcommands"
 	"github.com/midavuha1/go-course-lab/internal/gateway/push"
+	"github.com/midavuha1/go-course-lab/internal/gateway/pushgrpc"
+	grpcserver "github.com/midavuha1/go-course-lab/internal/grpc"
+	tripgrpc "github.com/midavuha1/go-course-lab/internal/grpc/trip"
 	"github.com/midavuha1/go-course-lab/internal/http/health"
 	"github.com/midavuha1/go-course-lab/internal/http/middleware"
 	"github.com/midavuha1/go-course-lab/internal/http/router"
@@ -20,11 +26,13 @@ import (
 	gethttp "github.com/midavuha1/go-course-lab/internal/http/trip/get"
 	positionlisthttp "github.com/midavuha1/go-course-lab/internal/http/trip/positions/list"
 	positionsavehttp "github.com/midavuha1/go-course-lab/internal/http/trip/positions/save"
+	"github.com/midavuha1/go-course-lab/internal/infra/kafka"
 	"github.com/midavuha1/go-course-lab/internal/infra/postgres"
 	"github.com/midavuha1/go-course-lab/internal/infra/postgres/transaction"
 	"github.com/midavuha1/go-course-lab/internal/infra/telemetry"
 	triprepo "github.com/midavuha1/go-course-lab/internal/repository/trip"
 	createuc "github.com/midavuha1/go-course-lab/internal/usecase/trip/create"
+	"github.com/midavuha1/go-course-lab/internal/usecase/trip/createcommand"
 	finishuc "github.com/midavuha1/go-course-lab/internal/usecase/trip/finish"
 	getuc "github.com/midavuha1/go-course-lab/internal/usecase/trip/get"
 	positionlistuc "github.com/midavuha1/go-course-lab/internal/usecase/trip/positions/list"
@@ -33,9 +41,10 @@ import (
 )
 
 type Container struct {
-	Logger  *slog.Logger
-	Server  *http.Server
-	closers []func(context.Context) error
+	Logger     *slog.Logger
+	Server     *http.Server
+	GRPCServer *grpcserver.Server
+	closers    []func(context.Context) error
 }
 
 func New(ctx context.Context, cfg config.Config) (_ *Container, err error) {
@@ -88,25 +97,34 @@ func New(ctx context.Context, cfg config.Config) (_ *Container, err error) {
 		return nil, err
 	}
 
-	createUC := createuc.New(tripRepo, txManager, tripMetrics, logger)
-	getUC := getuc.New(tripRepo)
-	finishUC := finishuc.New(tripRepo, txManager, tripMetrics, logger)
-
-	pushClient := push.NewClient(cfg.PushHTTPURL, cfg.PushRequestTimeout)
-
-	workerMetrics, err := positions.NewMetrics(providers.Meter)
+	eventMetrics, err := kafka.NewEventMetrics(providers.Meter)
 	if err != nil {
-		return nil, fmt.Errorf("create worker metrics: %w", err)
+		return nil, fmt.Errorf("create event metrics: %w", err)
+	}
+	commandMetrics, err := kafka.NewCommandMetrics(providers.Meter)
+	if err != nil {
+		return nil, fmt.Errorf("create command metrics: %w", err)
 	}
 
-	worker := positions.New(tripRepo, pushClient, workerMetrics, logger, providers.Tracer, positions.Config{
-		CheckInterval: cfg.PositionCheckInterval,
-		StaleAfter:    cfg.PositionStaleAfter,
-		Workers:       cfg.PositionWorkers,
-		QueueSize:     cfg.PositionQueueSize,
-		PushTimeout:   cfg.PushRequestTimeout,
+	kafkaProducer, err := kgo.NewClient(kgo.SeedBrokers(cfg.BrokerBrokers))
+	if err != nil {
+		return nil, fmt.Errorf("create kafka producer: %w", err)
+	}
+	c.closers = append(c.closers, func(context.Context) error {
+		kafkaProducer.Close()
+		return nil
 	})
-	worker.Start(context.WithoutCancel(ctx))
+
+	eventsProducer := kafka.NewEventsProducer(kafkaProducer, cfg.TripEventsTopic, eventMetrics)
+
+	createUC := createuc.New(tripRepo, txManager, tripMetrics, logger)
+	getUC := getuc.New(tripRepo)
+	finishUC := finishuc.New(tripRepo, txManager, tripMetrics, eventsProducer, logger)
+
+	worker, err := buildPushWorker(ctx, cfg, tripRepo, providers, logger, &c.closers)
+	if err != nil {
+		return nil, err
+	}
 	c.closers = append(c.closers, worker.Stop)
 
 	positionMetrics, err := telemetry.NewPositionMetrics(providers.Meter)
@@ -116,6 +134,41 @@ func New(ctx context.Context, cfg config.Config) (_ *Container, err error) {
 
 	positionSaveUC := positionsaveuc.New(tripRepo, txManager, positionMetrics, worker, logger)
 	positionListUC := positionlistuc.New(tripRepo)
+
+	consumerClient, err := kgo.NewClient(
+		kgo.SeedBrokers(cfg.BrokerBrokers),
+		kgo.ConsumerGroup(cfg.ConsumerGroup),
+		kgo.ConsumeTopics(cfg.TripCommandsTopic),
+		kgo.DisableAutoCommit(),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("create kafka consumer: %w", err)
+	}
+
+	commandsHandler := tripcommands.NewHandler(
+		createcommand.New(tripRepo, txManager),
+		tripcommands.NewDLQWriter(kafkaProducer, cfg.TripCommandsDLQTopic),
+		commandMetrics,
+		logger,
+	)
+	consumer := tripcommands.NewConsumer(consumerClient, commandsHandler, commandMetrics, logger)
+
+	consumerCtx, consumerCancel := context.WithCancel(context.WithoutCancel(ctx))
+	consumerDone := make(chan struct{})
+	go func() {
+		defer close(consumerDone)
+		consumer.Run(consumerCtx)
+	}()
+	c.closers = append(c.closers, func(ctx context.Context) error {
+		consumerCancel()
+		select {
+		case <-consumerDone:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		consumerClient.Close()
+		return nil
+	})
 
 	handler := router.New(router.Handlers{
 		Create:       createhttp.New(createUC, logger),
@@ -139,7 +192,62 @@ func New(ctx context.Context, cfg config.Config) (_ *Container, err error) {
 		WriteTimeout:      10 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
+
+	c.GRPCServer, err = grpcserver.New(
+		cfg.GRPCAddr,
+		tripgrpc.NewServer(createUC, getUC, finishUC, positionSaveUC, positionListUC),
+		logger,
+		providers.Tracer,
+		providers.Meter,
+		providers.Propagator,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("create grpc server: %w", err)
+	}
 	return c, nil
+}
+
+func buildPushWorker(
+	ctx context.Context,
+	cfg config.Config,
+	repo *triprepo.Repository,
+	providers *telemetry.Providers,
+	logger *slog.Logger,
+	closers *[]func(context.Context) error,
+) (*positions.Pool, error) {
+	workerMetrics, err := positions.NewMetrics(providers.Meter)
+	if err != nil {
+		return nil, fmt.Errorf("create worker metrics: %w", err)
+	}
+
+	var gateway interface {
+		RequestPosition(ctx context.Context, tripID, driverID uuid.UUID) error
+	}
+	switch cfg.PushTransport {
+	case "grpc":
+		metrics, err := pushgrpc.NewMetrics(providers.Meter)
+		if err != nil {
+			return nil, fmt.Errorf("create push grpc metrics: %w", err)
+		}
+		client, err := pushgrpc.NewClient(cfg.PushGRPCAddr, cfg.PushRequestTimeout, metrics)
+		if err != nil {
+			return nil, fmt.Errorf("create push grpc client: %w", err)
+		}
+		*closers = append(*closers, func(context.Context) error { return client.Close() })
+		gateway = client
+	default:
+		gateway = push.NewClient(cfg.PushHTTPURL, cfg.PushRequestTimeout)
+	}
+
+	worker := positions.New(repo, gateway, workerMetrics, logger, providers.Tracer, positions.Config{
+		CheckInterval: cfg.PositionCheckInterval,
+		StaleAfter:    cfg.PositionStaleAfter,
+		Workers:       cfg.PositionWorkers,
+		QueueSize:     cfg.PositionQueueSize,
+		PushTimeout:   cfg.PushRequestTimeout,
+	})
+	worker.Start(context.WithoutCancel(ctx))
+	return worker, nil
 }
 
 func (c *Container) Close(ctx context.Context) error {
